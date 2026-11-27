@@ -787,9 +787,11 @@ class WsSessionWorker:
         self._stats_lock = threading.Lock()
 
     def build_message(self) -> str:
-        subtle_link = make_subtle_z_link()
         emoji = random.choice(WS_EMOJI_POOL)
         line = f"{self.data['msg_text']} <{emoji}>"
+        if self.data.get("single_line"):
+            return line
+        subtle_link = make_subtle_z_link()
         body = ("\n" * 5).join([line] * random.randint(12, 18))
         return f"{subtle_link}\n\n{body}{WS_FOOTER}"
 
@@ -1925,6 +1927,7 @@ class WsAddReq(BaseModel):
     rename_min: float = 5.0
     rename_max: float = 15.0
     auto_start: Optional[bool] = True
+    single_line: Optional[bool] = False
 
 
 class WsAdjustReq(BaseModel):
@@ -2204,6 +2207,7 @@ def api_ws_add(
         "ua": ua,
         "device_id": dev_id,
         "auto_start": should_start,
+        "single_line": bool(body.single_line),
     }
 
     worker = WsSessionWorker(rec)
@@ -3162,6 +3166,10 @@ HTML_PAGE = """<!DOCTYPE html>
           <input id="wsGcName" placeholder="Group rename text" />
           <label>Message Text</label>
           <input id="wsMsgText" placeholder="Message body text" />
+          <label style="display:flex;align-items:center;gap:6px;margin-top:6px;">
+            <input id="wsSingleLine" type="checkbox" style="width:auto;" />
+            Send as single line (no link, no repeats, no footer)
+          </label>
         </div>
         <div>
           <div class="two-col-inline">
@@ -3783,6 +3791,7 @@ HTML_PAGE = """<!DOCTYPE html>
           rename_min: parseFloat(document.getElementById("wsRenameMin").value) || 5.0,
           rename_max: parseFloat(document.getElementById("wsRenameMax").value) || 15.0,
           auto_start: true,
+          single_line: document.getElementById("wsSingleLine").checked,
         };
         const { data } = await api("/api/ws/sessions", "POST", payload);
         document.getElementById("wsSessionId").value = "";
