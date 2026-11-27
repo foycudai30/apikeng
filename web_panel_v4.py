@@ -1076,6 +1076,11 @@ class WsSessionWorker:
                 d = res["response"].get("data", {})
                 if d and any("message_id" in str(v) for v in d.values()):
                     return True
+            # igrapiweb silently falls back graphql -> ws on a graphql failure; that fallback
+            # is a real, successful send (it has a client_context and no "ok": False/"error"),
+            # just not in the shape the two checks above expect.
+            if res.get("transport") == "ws" and res.get("client_context") and res.get("ok") is not False and "error" not in res:
+                return True
         return False
 
     def _fire_message_rr(self):
