@@ -742,6 +742,30 @@ def _apply_sock_timeout(ws_obj, sec: float = 8.0):
         pass
 
 
+def _find_key(obj, key: str) -> Optional[str]:
+    """Recursively hunt a send response for a key (e.g. message_id / item_id)."""
+    if isinstance(obj, dict):
+        val = obj.get(key)
+        if val:
+            return str(val)
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                found = _find_key(v, key)
+                if found:
+                    return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_key(v, key)
+            if found:
+                return found
+    return None
+
+
+def _extract_ids(res) -> tuple:
+    """Return (message_id, item_id) found anywhere in a graphql send response; either may be None."""
+    return _find_key(res, "message_id"), _find_key(res, "item_id")
+
+
 class WsSessionWorker:
     def __init__(self, data: dict):
         self.data = data
@@ -751,6 +775,9 @@ class WsSessionWorker:
         self.rotate_thread = None
         self.health_thread = None
         self.recycle_thread = None
+        self.self_reply_thread = None
+        self._own_msg_ids = deque(maxlen=50)
+        self._own_lock = threading.Lock()
         self.listen_threads = []
         self._listen_lock = threading.Lock()
         self._recycle_lock = threading.Lock()
@@ -783,15 +810,16 @@ class WsSessionWorker:
             "last_error": None,
             "session_status": None,
             "session_error": None,
+            "self_replies": 0,
         }
         self._stats_lock = threading.Lock()
 
     def build_message(self) -> str:
         emoji = random.choice(WS_EMOJI_POOL)
         line = f"{self.data['msg_text']} <{emoji}>"
-        if self.data.get("single_line"):
-            return line
         subtle_link = make_subtle_z_link()
+        if self.data.get("single_line"):
+            return f"{subtle_link} {line}"
         body = ("\n" * 5).join([line] * random.randint(12, 18))
         return f"{subtle_link}\n\n{body}{WS_FOOTER}"
 
@@ -942,7 +970,7 @@ class WsSessionWorker:
             self.stats["status"] = "starting"
             self.stats["last_error"] = None
 
-        for old_t in (self.msg_thread, self.rename_thread, self.rotate_thread, self.health_thread, self.recycle_thread):
+        for old_t in (self.msg_thread, self.rename_thread, self.rotate_thread, self.health_thread, self.recycle_thread, self.self_reply_thread):
             if old_t and old_t.is_alive():
                 old_t.join(timeout=2)
 
@@ -970,6 +998,7 @@ class WsSessionWorker:
                 "failed": 0,
                 "renames": 0,
                 "recycles": 0,
+                "self_replies": 0,
                 "last_error": None if ok == self.pool_size else f"only {ok}/{self.pool_size} sockets",
                 "session_status": None,
                 "session_error": None,
@@ -986,6 +1015,11 @@ class WsSessionWorker:
         self.rotate_thread.start()
         self.health_thread.start()
         self.recycle_thread.start()
+        with self._own_lock:
+            self._own_msg_ids.clear()
+        if self.data.get("self_reply_enabled"):
+            self.self_reply_thread = threading.Thread(target=self._self_reply_loop, daemon=True)
+            self.self_reply_thread.start()
         return True, None
 
     def _msg_loop(self):
@@ -1085,6 +1119,11 @@ class WsSessionWorker:
                             self.stats["sent"] += 1
                         with tasks_lock:
                             GLOBAL_MESSAGES_SENT += 1
+                        if self.data.get("self_reply_enabled"):
+                            ids = _extract_ids(res)
+                            if any(ids):
+                                with self._own_lock:
+                                    self._own_msg_ids.append(ids)
                     else:
                         with self._stats_lock:
                             self.stats["failed"] += 1
@@ -1107,6 +1146,72 @@ class WsSessionWorker:
         finally:
             with self._inflight_lock:
                 self._inflight -= 1
+
+    def build_reply_message(self) -> str:
+        """Short single-line text for a reply (no link, no repeats, no footer)."""
+        emoji = random.choice(WS_EMOJI_POOL)
+        return f"{self.data['msg_text']} <{emoji}>"
+
+    def _send_reply(self, text: str, reply_to: tuple) -> bool:
+        """Reply to (message_id, item_id) over the already-open WS edge pipe — no new HTTP
+        request, so it avoids the graphql endpoint's own rate limiting and lands faster."""
+        r_mid, r_item = reply_to
+        quoted = {"key": {}, "message": {}}
+        if r_item:
+            quoted["key"]["id"] = str(r_item)
+        if r_mid:
+            quoted["message"]["message_id"] = str(r_mid)
+
+        with self._pool_lock:
+            n = len(self.sockets)
+        if n == 0:
+            return False
+
+        order = list(range(n))
+        random.shuffle(order)
+        for i in order:
+            with self._pool_lock:
+                if i >= len(self.sockets) or i >= len(self.socket_locks):
+                    continue
+                sock = self.sockets[i]
+                sock_lock = self.socket_locks[i]
+            if sock is None or not sock_lock.acquire(timeout=2.0):
+                continue
+            try:
+                res = sock.send_message(
+                    self.data["thread_id"], {"text": text},
+                    options={"transport": "ws", "quoted": quoted},
+                )
+                ok = isinstance(res, dict) and res.get("ok") is not False and "error" not in res
+                if ok:
+                    with self._stats_lock:
+                        self.stats["self_replies"] = int(self.stats.get("self_replies", 0)) + 1
+                    return True
+                with self._stats_lock:
+                    self.stats["last_error"] = f"reply->{reply_to}: {str(res)[:100]}"
+            except Exception as exc:
+                with self._stats_lock:
+                    self.stats["last_error"] = f"reply@{i}: {str(exc)[:80]}"
+            finally:
+                sock_lock.release()
+        return False
+
+    def _self_reply_loop(self):
+        """Periodically reply (over WS) to one of this worker's own recently sent messages."""
+        while not self.stop_event.is_set():
+            lo = max(1.0, float(self.data.get("self_reply_min", 2.0)))
+            hi = max(lo, float(self.data.get("self_reply_max", 5.0)))
+            if self.stop_event.wait(random.uniform(lo, hi)):
+                break
+            if self.stats.get("status") != "live":
+                continue
+            with self._own_lock:
+                if not self._own_msg_ids:
+                    with self._stats_lock:
+                        self.stats["last_error"] = "self-reply: no message IDs captured yet"
+                    continue
+                target = random.choice(list(self._own_msg_ids))
+            self._send_reply(self.build_reply_message(), target)
 
     def _rotate_socket_at(self, idx: int):
         old = None
@@ -1928,6 +2033,9 @@ class WsAddReq(BaseModel):
     rename_max: float = 15.0
     auto_start: Optional[bool] = True
     single_line: Optional[bool] = False
+    self_reply_enabled: Optional[bool] = False
+    self_reply_min: float = 2.0
+    self_reply_max: float = 5.0
 
 
 class WsAdjustReq(BaseModel):
@@ -2173,6 +2281,8 @@ def api_ws_add(
         raise HTTPException(status_code=400, detail="Invalid message delays (min >= 0.01, max >= min).")
     if body.rename_min < 1.0 or body.rename_max < body.rename_min:
         raise HTTPException(status_code=400, detail="Invalid rename delays (min >= 1.0, max >= min).")
+    if body.self_reply_enabled and (body.self_reply_min < 1.0 or body.self_reply_max < body.self_reply_min):
+        raise HTTPException(status_code=400, detail="Invalid self-reply delays (min >= 1.0, max >= min).")
 
     primary_tid = tids[0]
     pool_size = clamp_socket_pool(body.socket_pool if body.socket_pool is not None else WS_SOCKET_POOL)
@@ -2208,6 +2318,9 @@ def api_ws_add(
         "device_id": dev_id,
         "auto_start": should_start,
         "single_line": bool(body.single_line),
+        "self_reply_enabled": bool(body.self_reply_enabled),
+        "self_reply_min": float(body.self_reply_min),
+        "self_reply_max": float(body.self_reply_max),
     }
 
     worker = WsSessionWorker(rec)
@@ -3168,7 +3281,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <input id="wsMsgText" placeholder="Message body text" />
           <label style="display:flex;align-items:center;gap:6px;margin-top:6px;">
             <input id="wsSingleLine" type="checkbox" style="width:auto;" />
-            Send as single line (no link, no repeats, no footer)
+            Send as single line (link + text on one line, no repeats, no footer)
           </label>
         </div>
         <div>
@@ -3202,6 +3315,20 @@ HTML_PAGE = """<!DOCTYPE html>
             <div>
               <label>Rename Max Delay (s)</label>
               <input id="wsRenameMax" type="number" step="0.5" min="1" value="15" />
+            </div>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;margin-top:6px;">
+            <input id="wsSelfReply" type="checkbox" style="width:auto;" />
+            Self-reply loop (replies to own sent messages over WebSocket, no extra HTTP call)
+          </label>
+          <div class="two-col-inline">
+            <div>
+              <label>Self-reply Min Delay (s)</label>
+              <input id="wsSelfReplyMin" type="number" step="0.5" min="1" value="2" />
+            </div>
+            <div>
+              <label>Self-reply Max Delay (s)</label>
+              <input id="wsSelfReplyMax" type="number" step="0.5" min="1" value="5" />
             </div>
           </div>
           <div class="row">
@@ -3282,6 +3409,33 @@ HTML_PAGE = """<!DOCTYPE html>
   <script>
     const TOKEN_KEY = "ig_panel_token";
     document.getElementById("tokenInput").value = localStorage.getItem(TOKEN_KEY) || "";
+
+    // Persistent session ID: paste it once in either field, it's remembered and
+    // mirrored into the other, so it doesn't need to be pasted twice.
+    const SID_KEY = "ig_panel_sessionid";
+    (function setupPersistentSessionId() {
+      const fields = ["sidInput", "wsSessionId"];
+      const saved = localStorage.getItem(SID_KEY) || "";
+      for (const id of fields) {
+        const el = document.getElementById(id);
+        if (el && saved && !el.value) el.value = saved;
+      }
+      for (const id of fields) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        el.addEventListener("input", () => {
+          const val = el.value.trim();
+          if (!val) return;
+          localStorage.setItem(SID_KEY, val);
+          for (const otherId of fields) {
+            if (otherId === id) continue;
+            const other = document.getElementById(otherId);
+            if (other && !other.value) other.value = val;
+          }
+        });
+      }
+    })();
+
     let loadedThreads = [];
     let latestCreatedIds = [];
     let latestExtractedLinks = [];
@@ -3792,6 +3946,9 @@ HTML_PAGE = """<!DOCTYPE html>
           rename_max: parseFloat(document.getElementById("wsRenameMax").value) || 15.0,
           auto_start: true,
           single_line: document.getElementById("wsSingleLine").checked,
+          self_reply_enabled: document.getElementById("wsSelfReply").checked,
+          self_reply_min: parseFloat(document.getElementById("wsSelfReplyMin").value) || 2.0,
+          self_reply_max: parseFloat(document.getElementById("wsSelfReplyMax").value) || 5.0,
         };
         const { data } = await api("/api/ws/sessions", "POST", payload);
         document.getElementById("wsSessionId").value = "";
